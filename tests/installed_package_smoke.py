@@ -18,6 +18,21 @@ def main():
         subprocess.run(
             [str(python), "-m", "pip", "install", "--no-deps", str(wheels[0])], check=True
         )
+        # Inspect the installed distribution, independently of the source tree.
+        license_info = subprocess.check_output(
+            [
+                str(python), "-I", "-B", "-c",
+                "import json, importlib.metadata as m\n"
+                "d = m.distribution('chmemx')\n"
+                "print(json.dumps([d.metadata['License-Expression'], "
+                "d.metadata.get_all('License-File'), d.read_text('licenses/LICENSE')]))",
+            ],
+            text=True,
+        )
+        source_license = Path(__file__).resolve().parents[1] / "LICENSE"
+        assert json.loads(license_info) == [
+            "LicenseRef-MITNC-1.1", ["LICENSE"], source_license.read_text(encoding="utf-8")
+        ], "Installed license metadata or text differs from the project license"
         project = root / "project"
         subprocess.run(["git", "init", "-q", str(project)], check=True)
         command = [

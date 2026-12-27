@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "chmemx"
 version = "0.5.5"
 description = "Local-first shared AI memory graph with centralized curation and vector routing"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "LicenseRef-MITNC-1.1"
+license-files = ["LICENSE"]
 
 [project.scripts]
 chmemx = "chmemx.cli:main"

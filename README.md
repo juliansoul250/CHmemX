@@ -3,7 +3,7 @@
 **English** | [简体中文](README.zh-CN.md)
 
 [![Tests](https://github.com/juliansoul250/CHmemX/actions/workflows/test.yml/badge.svg)](https://github.com/juliansoul250/CHmemX/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 
 Local-first shared memory for AI agents, with reviewed writes and Git history.
@@ -32,12 +32,12 @@ against another process with the same user's file permissions.
 Requirements: Python 3.10+ and Git. Choose an existing Git project and a new, separate
 directory for memory. Project facts must cite committed source files.
 
-On macOS or Linux:
+To install this revision on macOS or Linux, run these commands from the checkout root.
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'git+https://github.com/juliansoul250/CHmemX.git@v0.5.5'
+python -m pip install .
 
 chmemx --store /absolute/private-memory --cwd /absolute/git-project \
   --agent-id source-one init --project-id project-demo
@@ -234,4 +234,13 @@ CI covers Linux/Python 3.10 and 3.12, macOS/3.11 and Windows/3.11. Tests use syn
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 
-[MIT License](LICENSE)
+## License
+
+This revision uses the [MIT + No Capture License (MITNC-1.1)](LICENSE).
+It is source-available. Subject to the license conditions, parties outside
+the exclusions in Section 2 may use CHmemX commercially, modify it and redistribute it.
+
+Earlier copies distributed under [MIT](https://github.com/juliansoul250/CHmemX/blob/544b908865303677583c958606a3007ed7e110e6/LICENSE)
+retain their original terms. Check the license bundled with your copy, as the
+package version alone does not distinguish these builds. Third-party dependencies
+and separately downloaded models retain their own licenses.

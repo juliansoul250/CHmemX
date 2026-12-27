@@ -3,7 +3,7 @@
 [English](README.md) | **简体中文**
 
 [![Tests](https://github.com/juliansoul250/CHmemX/actions/workflows/test.yml/badge.svg)](https://github.com/juliansoul250/CHmemX/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 
 供多个 AI Agent 使用的本地共享记忆，写入经过审阅，历史由 Git 保存。
@@ -26,12 +26,12 @@ CHmemX 让不同工具中的 Agent 复用已确认的偏好、决策和经验。
 
 需要 Python 3.10+ 和 Git。选择一个现有 Git 项目，再为记忆指定一个新建的独立目录。项目事实必须引用已提交的来源文件。
 
-macOS 或 Linux：
+在 macOS 或 Linux 上安装当前版本时，请在这份源码的根目录执行以下命令。
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'git+https://github.com/juliansoul250/CHmemX.git@v0.5.5'
+python -m pip install .
 
 chmemx --store /absolute/private-memory --cwd /absolute/git-project \
   --agent-id source-one init --project-id project-demo
@@ -186,4 +186,8 @@ CI 覆盖 Linux/Python 3.10、3.12，macOS/3.11 和 Windows/3.11。测试只使�
 - [贡献指南](CONTRIBUTING.zh-CN.md)
 - [更新记录](CHANGELOG.md)
 
-[MIT 许可证](LICENSE)
+## 许可证
+
+当前版本采用 [MIT + No Capture 许可证（MITNC-1.1）](LICENSE)，属于源码可用许可。未被第 2 条排除的用户在遵守协议的前提下可以商用、修改和再分发。
+
+此前按 [MIT 许可](https://github.com/juliansoul250/CHmemX/blob/544b908865303677583c958606a3007ed7e110e6/LICENSE)分发的副本保留原授权。不同构建可能使用相同版本号，请以随包附带的许可证为准。第三方依赖和单独下载的模型沿用各自的许可证。
