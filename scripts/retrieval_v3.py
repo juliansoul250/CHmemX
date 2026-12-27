@@ -34,6 +34,7 @@ except ImportError:
 
 TYPE = "memorygraph-hybrid-pointer-v3"
 CHUNKING_RECIPE = "sentence-token-overflow-v1"
+CLAIM_RECIPE = "record-token-overflow-r4"
 ENGLISH_FUNCTION_WORDS = frozenset(
     "a an the and or but if of to in on at by for from with as is are was were be been "
     "do does did have has had can could should would will shall may might must "
@@ -226,6 +227,14 @@ class LocalEncoder:
             raise ValueError("INVALID_EMBEDDING")
         return pooled.tolist()
 
+    def record_chunks(self, text: str) -> list[str]:
+        """Keep the scope of a short rule attached to its condition and conclusion."""
+        encoded = self.tokenizer.encode(text)
+        return [
+            self.tokenizer.decode(part.ids, skip_special_tokens=True)
+            for part in [encoded, *encoded.overflowing]
+        ]
+
     def chunks(self, text: str) -> list[str]:
         # Keep independent statements apart. Token overflow still retains every
         # long sentence's tail; retrieval always returns the full approved body.
@@ -245,7 +254,11 @@ def build(
     model_dir: Path | None = None,
     contexts: dict | None = None,
     previous: dict | None = None,
+    *,
+    chunking_recipe: str = CHUNKING_RECIPE,
 ) -> dict:
+    if chunking_recipe not in (CHUNKING_RECIPE, CLAIM_RECIPE):
+        raise ValueError("UNKNOWN_CHUNKING_RECIPE")
     store = store.resolve()
     before = clean_head(store)
     base = lexical.build_index(store, taxonomy, 2048, STRICT)
@@ -326,19 +339,20 @@ def build(
     reused = 0
     computed = 0
     if encoder:
+        make_chunks = encoder.record_chunks if chunking_recipe == CLAIM_RECIPE else encoder.chunks
         chunk_texts = []
         owners = []
         for meta in base["records"]:
             # Titles and hand-written search hints are excluded from semantic encoding:
             # the approved body is the factual source.
             key = digest({"body": raw_bodies[meta["id"]], "model_lock": encoder.lock,
-                          "chunking_recipe": CHUNKING_RECIPE})
+                          "chunking_recipe": chunking_recipe})
             meta["embedding_input_digest"] = key
             if cache.get(key):
                 dense.extend({"record_id": meta["id"], "vector": v} for v in cache[key])
                 reused += len(cache[key])
                 continue
-            for chunk in encoder.chunks(raw_bodies[meta["id"]]):
+            for chunk in make_chunks(raw_bodies[meta["id"]]):
                 owners.append(meta["id"])
                 chunk_texts.append(chunk)
         for offset in range(0, len(chunk_texts), 8):
@@ -362,7 +376,7 @@ def build(
             "dense_window": 0.08,
             "model_directory": str(model_dir.resolve()) if model_dir else None,
             "model_lock": encoder.lock if encoder else None,
-            "chunking_recipe": CHUNKING_RECIPE if encoder else None,
+            "chunking_recipe": chunking_recipe if encoder else None,
             "document_frequency": dict(df),
             "chunks": dense,
         },

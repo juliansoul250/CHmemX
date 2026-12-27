@@ -61,6 +61,13 @@ chmemx --store /absolute/test-store --cwd /absolute/test-project --agent-id sour
   recall 'When do sealed samples ship?' --query-plan plan.json --verify-claim
 ```
 
+For a semantic store, the public service builds a separate derived
+`index-claim-r4.json` on the first verified query. It embeds short rules with
+their conditions and splits long ones only at the token window. Ordinary
+recall keeps its sentence index. Rebuilding one does not replace the other.
+The store HEAD, model and chunking recipe protect against stale vector reuse.
+Use the same `--model-dir` as the rest of your service when using a dense store.
+
 The reader compares up to four current passages and may select up to three.
 The subprocess receives the original question and those passages over a
 private pipe. It cannot create a record or grant approval. It exits after

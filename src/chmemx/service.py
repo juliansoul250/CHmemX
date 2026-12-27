@@ -35,6 +35,7 @@ class Service:
         self.reader = None
         self.reader_hash = None
         self._claim_reader = None
+        self._claim_hash = None
 
     def initialize(self, project_id: str, mode="team"):
         if mode not in ("team", "personal"):
@@ -70,7 +71,10 @@ class Service:
     def source_statistics(self):
         return self.queue.stats(self.agent_id)
 
-    def rebuild(self):
+    def _index_path_for(self, claim):
+        return self.state / "index-claim-r4.json" if claim else self.index_path
+
+    def rebuild(self, *, claim=False):
         # Automatic taxonomy gives a new user a usable directory without hand editing schemas.
         _, records, _ = search.lexical.collect_active(self.store)
         groups = {}
@@ -104,14 +108,23 @@ class Service:
             ]
         taxonomy = self.state / "taxonomy.json"
         core.atomic_json(taxonomy, {"cells": cells}, 0o600)
-        previous = core.load_json(self.index_path) if self.index_path.exists() else None
-        index = search.build(self.store, taxonomy, self.model_dir, previous=previous)
-        core.atomic_json(self.index_path, index, 0o600)
-        self.reader = None
+        path = self._index_path_for(claim)
+        previous = core.load_json(path) if path.exists() else None
+        recipe = search.CLAIM_RECIPE if claim else search.CHUNKING_RECIPE
+        index = search.build(self.store, taxonomy, self.model_dir, previous=previous,
+                             chunking_recipe=recipe)
+        core.atomic_json(path, index, 0o600)
+        if claim:
+            if self._claim_reader is not None:
+                self._claim_reader.verifier.close()
+            self._claim_reader = None
+            self._claim_hash = None
+        else:
+            self.reader = None
         return {"status": "INDEX_READY", "head": index["memory_graph_head"]}
 
-    def _index_bytes(self):
-        path = self.index_path
+    @staticmethod
+    def _index_bytes(path):
         if path.is_symlink() or not path.is_file():
             raise core.MemoryError("STATE_UNAVAILABLE", "A regular local index is required.")
         try:
@@ -130,32 +143,41 @@ class Service:
             raise ValueError("INDEX_STORE_MISMATCH")
         return index
 
-    def _reader(self):
+    def _reader(self, *, claim=False):
+        # Separate derived indexes leave the default chunking and ranking intact.
         head = search.clean_head(self.store)
-        if not self.index_path.exists() and not self.index_path.is_symlink():
-            self.rebuild()
-        raw = self._index_bytes()
+        path = self._index_path_for(claim)
+        if not path.exists() and not path.is_symlink():
+            self.rebuild(claim=claim)
+        raw = self._index_bytes(path)
         current = hashlib.sha256(raw).digest()
         requested_model = str(self.model_dir.resolve()) if self.model_dir else None
-        if (
-            self.reader is not None
-            and self.reader_hash == current
-            and self.reader.index["memory_graph_head"] == head
-            and self.reader.index["hybrid"].get("model_directory") == requested_model
-        ):
-            return self.reader
+        reader = self._claim_reader if claim else self.reader
+        digest = self._claim_hash if claim else self.reader_hash
+
+        def matches(index):
+            return (
+                index["memory_graph_head"] == head
+                and index["hybrid"].get("model_directory") == requested_model
+                and (not claim or not requested_model
+                     or index["hybrid"].get("chunking_recipe") == search.CLAIM_RECIPE)
+            )
+
+        if reader is not None and digest == current and matches(reader.index):
+            return reader
         index = self._parse_index(raw)
-        if (
-            index["memory_graph_head"] != head
-            or index["hybrid"].get("model_directory") != requested_model
-        ):
-            self.rebuild()
-            raw = self._index_bytes()
+        if not matches(index):
+            self.rebuild(claim=claim)
+            raw = self._index_bytes(path)
             current = hashlib.sha256(raw).digest()
             index = self._parse_index(raw)
-        if self._claim_reader is not None:
-            self._claim_reader.verifier.close()
-            self._claim_reader = None
+        if claim:
+            from .claim.reader import ClaimReader
+            if self._claim_reader is not None:
+                self._claim_reader.verifier.close()
+            self._claim_reader = ClaimReader(index)
+            self._claim_hash = current
+            return self._claim_reader
         self.reader = search.Retriever(index)
         self.reader_hash = current
         return self.reader
@@ -222,12 +244,7 @@ class Service:
                               body_limit=body_limit)
         if (verify_claim or plan is not None) and (plan is None or plan["decision"] != "search"):
             return plans.decision_result(plan)
-        reader = self._reader()
-        if verify_claim:
-            if self._claim_reader is None or self._claim_reader.index is not reader.index:
-                from .claim.reader import ClaimReader
-                self._claim_reader = ClaimReader(reader.index)
-            reader = self._claim_reader
+        reader = self._reader(claim=True) if verify_claim else self._reader()
         result = (reader.recall(query, self.cwd, limit, association_limit) if plan is None
                   else reader.recall(query, self.cwd, limit, association_limit, query_plan=plan))
         # Verification withholds the body and source of every review-only record.

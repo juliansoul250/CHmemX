@@ -128,3 +128,43 @@ class PublicClaimCheck(unittest.TestCase):
         with self.assertRaises(core.MemoryError) as error:
             self.service.recall("parcel")
         self.assertEqual("STATE_UNAVAILABLE", error.exception.code)
+
+    def test_claim_mode_retains_record_context_without_replacing_sentence_index(self):
+        from chmemx.scripts import retrieval_v3 as v3
+
+        class Encoder:
+            lock = {"revision": "local-fixture"}
+
+            def __init__(self, _):
+                pass
+
+            def chunks(self, body):
+                return body.split(". ")
+
+            def record_chunks(self, body):
+                return [body]
+
+            def encode(self, texts):
+                return [[1.0, 0.0] for _ in texts]
+
+        self.approve_upload(
+            self.service.upload(**self.preference(value="Drafts are blue. Final copies are red."))
+        )
+        self.service.model_dir = self.root / "fake-encoder"
+        with patch.object(v3, "LocalEncoder", Encoder):
+            self.service.rebuild()
+            original = self.service.index_path.read_bytes()
+            index = json.loads(original)
+            self.assertEqual(2, len(index["hybrid"]["chunks"]))
+            self.service.rebuild(claim=True)
+            self.assertEqual(original, self.service.index_path.read_bytes())
+            claim = json.loads((self.service.state / "index-claim-r4.json").read_bytes())
+            self.assertEqual(1, len(claim["hybrid"]["chunks"]))
+            self.assertNotEqual(
+                index["hybrid"]["chunking_recipe"], claim["hybrid"]["chunking_recipe"]
+            )
+            self.assertNotIn("Drafts are blue", json.dumps(claim))
+            self.assertNotEqual(
+                index["records"][0]["embedding_input_digest"],
+                claim["records"][0]["embedding_input_digest"],
+            )
