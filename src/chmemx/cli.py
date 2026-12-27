@@ -72,6 +72,7 @@ def main():
     recall.add_argument("--limit", type=int, default=5)
     recall.add_argument("--body-limit", type=int, help="Optional body preview in characters (256–16384)")
     recall.add_argument("--association-limit", type=int, default=3)
+    recall.add_argument("--verify-claim", action="store_true", help="Check supporting passages using the optional local model")
     recall.add_argument("--query-plan", type=Path, help="Caller-understood plan JSON; missing plan does not search")
     review = sub.add_parser("review")
     review.add_argument("upload_id")
@@ -137,6 +138,7 @@ def main():
             from . import query_plan
             result = service.recall_understood(args.query, args.limit, body_limit=args.body_limit,
                                               association_limit=args.association_limit,
+                                              verify_claim=args.verify_claim,
                                               query_plan=query_plan.load(args.query_plan) if args.query_plan else None)
         elif args.command == "review":
             result = service.review(args.upload_id, refresh=args.refresh)

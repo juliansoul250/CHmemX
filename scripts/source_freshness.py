@@ -102,6 +102,12 @@ def check(record):
         if any(x.is_symlink() for x in (target, *target.parents)):
             return result("UNVERIFIED", "Symlink dependency is not followed.")
 
+        # A missing checkout (including an unmounted volume) cannot be
+        # verified. Do not spawn Git or open a directory, pipe, or device.
+        # The next recall must try again, just as on a Git read failure.
+        if not target.is_file():
+            raise FileNotFoundError("source is not an available regular file")
+
         def git(*args):
             return subprocess.run(
                 ["git", "-C", str(root), *args], capture_output=True, check=True, timeout=10

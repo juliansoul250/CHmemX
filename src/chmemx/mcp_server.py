@@ -44,6 +44,10 @@ TOOLS = [
             "properties": {
                 "query": {"type": "string", "maxLength": 8192},
                 "query_plan": QUERY_PLAN_SCHEMA,
+                "verify_claim": {
+                    "type": "boolean", "default": False,
+                    "description": "Opt in to local passage verification. Requires a query plan and a configured MLX runtime.",
+                },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20},
                 "body_limit": {
                     "type": "integer", "minimum": 256, "maximum": 16384,
@@ -62,12 +66,19 @@ TOOLS = [
     },
     {
         "name": "upload",
-        "description": "Submit a sourced fact/preference. Team mode queues it; explicit personal policy may auto-commit low-risk additions. Conflicts always require Owner review.",
+        "description": "Supply either value or fact with key and source. Team mode queues it; explicit personal policy may auto-commit low-risk additions. Conflicts always require Owner review.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "key": {"type": "string", "maxLength": 256},
                 "value": {"type": "string", "maxLength": 8192},
+                "fact": {
+                    "type": "object", "additionalProperties": False,
+                    "description": "Alternative to value. Rendered to a single reviewed value before signature verification.",
+                    "required": ["subject","attribute","value"],
+                    "properties": {k: {"type": "string", "minLength": 1, "maxLength": size}
+                                   for k, size in (("subject",160),("attribute",160),("value",2048),("conditions",2048))},
+                },
                 "source": {
                     "type": "object",
                     "properties": {
@@ -98,7 +109,7 @@ TOOLS = [
                     "additionalProperties": False,
                 },
             },
-            "required": ["key", "value", "source"],
+            "required": ["key", "source"],
             "additionalProperties": False,
         },
         "annotations": {
@@ -157,6 +168,12 @@ def dispatch(service, message, initialized):
             schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
             if arguments.keys() - schema["properties"].keys():
                 raise ValueError("Unknown tool arguments")
+            if name == "upload" and ("fact" in arguments) == ("value" in arguments):
+                raise ValueError("ONE_VALUE_OR_FACT_REQUIRED")
+            if name == "upload" and "fact" in arguments:
+                from .scripts.fact_fields import render
+                arguments = dict(arguments)
+                arguments["value"] = render(arguments.pop("fact"))
             function = getattr(service, {"recall": "recall_understood", "start": "start_understood"}.get(name, name))
             inspect.signature(function).bind(**arguments)
             result = function(**arguments)

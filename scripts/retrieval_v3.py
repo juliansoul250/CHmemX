@@ -8,21 +8,27 @@ the derived index. Model downloads are an explicit separate installation step.
 from __future__ import annotations
 
 import argparse
-import copy
+import errno
 import hashlib
+import io
 import json
 import math
+import os
+import stat
 import re
 import subprocess
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 try:
+    from . import hybrid_fusion
     from . import vector_memory as lexical
     from . import source_freshness
 except ImportError:
+    import hybrid_fusion
     import vector_memory as lexical
     import source_freshness
 
@@ -67,6 +73,37 @@ def git(root: Path, *args: str) -> bytes:
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True).stdout
 
 
+def _committed_blobs(store: Path, head: str, paths: list[str]):
+    """Read the pinned tree in order. Frame by blob size, never by content lines."""
+    for start in range(0, len(paths), 32):
+        group = paths[start:start + 32]
+        if any(not path or any(ch in path for ch in "\n\r\0") or
+               Path(path).is_absolute() or ".." in Path(path).parts for path in group):
+            raise ValueError("PATH_ESCAPE")
+        request = "".join(f"{head}:{path}\n" for path in group).encode()
+        # Never wait for two finite pipes in opposite directions on macOS.
+        # Only revision/path requests enter the anonymous file, not bodies.
+        with tempfile.TemporaryFile(mode="w+b") as source:
+            source.write(request)
+            source.seek(0)
+            output = subprocess.run(
+                ["git", "-C", str(store), "cat-file", "--batch"],
+                stdin=source, capture_output=True, check=True, timeout=60,
+            ).stdout
+        stream = io.BytesIO(output)
+        for path in group:
+            header = stream.readline().split()
+            if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+                raise ValueError("COMMITTED_BLOB_UNAVAILABLE")
+            size = int(header[2])
+            data = stream.read(size)
+            if len(data) != size or stream.read(1) != b"\n":
+                raise ValueError("COMMITTED_BLOB_INCOMPLETE")
+            yield path, data
+        if stream.read(1):
+            raise ValueError("COMMITTED_BLOB_TRAILING_DATA")
+
+
 def clean_head(root: Path) -> str:
     lines = git(root, "status", "--porcelain=v2", "--branch", "--untracked-files=no").splitlines()
     if any(line and not line.startswith(b"# ") for line in lines):
@@ -91,6 +128,42 @@ def local_bytes(root: Path, rel: str) -> bytes:
             raise ValueError("SYMLINK_REJECTED")
     target.resolve().relative_to(root.resolve())
     return target.read_bytes()
+
+
+def _bound_bytes(root: Path, rel: str) -> bytes:
+    """Reopen from the verified root on every check, without resolving each prefix.
+
+    On POSIX each step pins a directory and rejects symlinks at open time. The
+    fallback retains the original path checks. No byte, mtime or FD cache.
+    """
+    if not (os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+            and hasattr(os, "O_DIRECTORY")):
+        return local_bytes(root, rel)
+    path = Path(rel)
+    if not path.parts or path.is_absolute() or ".." in path.parts:
+        raise ValueError("PATH_ESCAPE")
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(root, directory)
+    try:
+        for part in path.parts[:-1]:
+            child = os.open(part, directory, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, flags, dir_fd=parent)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("BOUND_FILE_NOT_REGULAR")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return stream.read()
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError("SYMLINK_REJECTED") from exc
+        raise
+    finally:
+        os.close(parent)
 
 
 def save(path: Path, obj: Any, replace: bool = False):
@@ -194,18 +267,19 @@ def build(
             and encoder
             and previous["hybrid"]["model_lock"] == encoder.lock
         ):
+            # Preserve per-record chunk order without rescanning every chunk per record.
+            grouped = {}
+            for chunk in previous["hybrid"]["chunks"]:
+                grouped.setdefault(chunk["record_id"], []).append(chunk["vector"])
             for rec in previous["records"]:
                 if rec.get("embedding_input_digest"):
-                    cache[rec["embedding_input_digest"]] = [
-                        c["vector"]
-                        for c in previous["hybrid"]["chunks"]
-                        if c["record_id"] == rec["id"]
-                    ]
+                    cache[rec["embedding_input_digest"]] = grouped.get(rec["id"], [])
     raw_bodies = {}
     protected = {"catalog.json"}
-    for meta in base["records"]:
-        rel = meta["record_path"]
-        committed = git(store, "show", f"{before}:{rel}")
+    paths = [meta["record_path"] for meta in base["records"]]
+    for meta, (rel, committed) in zip(
+        base["records"], _committed_blobs(store, before, paths), strict=True
+    ):
         if local_bytes(store, rel) != committed:
             raise ValueError("RECORD_CHANGED")
         record = json.loads(committed)
@@ -222,7 +296,8 @@ def build(
         if (store / rel).is_file():
             protected.add(rel)
     bound = {
-        rel: hashlib.sha256(git(store, "show", f"{before}:{rel}")).hexdigest() for rel in protected
+        rel: hashlib.sha256(data).hexdigest()
+        for rel, data in _committed_blobs(store, before, sorted(protected))
     }
     node_ids = {n["uid"] for n in base["nodes"]}
     removed = []
@@ -300,8 +375,26 @@ def build(
     return base
 
 
+def _bm25_postings(records, frequency):
+    """Precompute per-document contributions; add in original query term order."""
+    count = len(records)
+    avg = sum(row["lexical_length"] for row in records.values()) / max(count, 1)
+    postings = {}
+    for rid, row in records.items():
+        norm = 1.2 * (0.25 + 0.75 * row["lexical_length"] / max(avg, 1))
+        for token, tf in row["lexical_counts"].items():
+            if tf:
+                df = frequency.get(token, 0)
+                idf = math.log(1 + (count - df + 0.5) / (df + 0.5))
+                postings.setdefault(token, []).append((rid, idf * tf * 2.2 / (tf + norm)))
+    return postings
+
+
 class Retriever:
-    def __init__(self, index: dict, *, source_checks: bool = True):
+    def __init__(self, index: dict, *, source_checks: bool = True, fusion: str = "baseline"):
+        if fusion not in ("baseline", *hybrid_fusion.POLICIES):
+            raise ValueError("UNKNOWN_FUSION")
+        self.fusion = fusion
         if index.get("type") != TYPE:
             raise ValueError("INDEX_VERSION_UNSUPPORTED")
         core = {k: v for k, v in index.items() if k != "index_digest"}
@@ -320,14 +413,27 @@ class Retriever:
         self.encoder = LocalEncoder(Path(model)) if model else None
         if self.encoder and self.encoder.lock != index["hybrid"]["model_lock"]:
             raise ValueError("MODEL_VERSION_CHANGED")
-        self.lexical = copy.deepcopy(index)
-        self.lexical["type"] = lexical.INDEX_TYPE
-        self.lexical["scoring_profile"]["absolute_threshold"] = 0
-        self.lexical["scoring_profile"]["relative_threshold"] = 0
-        self._dense_matrix = None
+        # Do not duplicate the dense matrix, source metadata or body term counts.
+        self.lexical = {
+            **index,
+            "type": lexical.INDEX_TYPE,
+            "scoring_profile": {
+                **index["scoring_profile"],
+                "absolute_threshold": 0,
+                "relative_threshold": 0,
+            },
+        }
+        self._prepared = lexical.PreparedPointers(self.lexical)
+        self._bm25 = _bm25_postings(self.records, index["hybrid"]["document_frequency"])
+        # Share only index features. Search scopes and scores are query-local.
+        self._chunk_groups = {}
+        self._matrices = {}
+        for chunk in index["hybrid"]["chunks"]:
+            pid = self.records[chunk["record_id"]].get("project_id")
+            self._chunk_groups.setdefault(pid, []).append(chunk)
         self.body_terms = {}
         self.navigation_terms = {}
-        self.key_phrases = {}
+        self.key_phrases = self._prepared.keys
         for rid, meta in self.records.items():
             # BM25 counts include body + key. Remove key components: a generic
             # namespace such as 'service' is not evidence about an invoice service.
@@ -337,16 +443,12 @@ class Retriever:
                 node = self.nodes[uid]
                 texts.extend([node["title"], *node.get("keywords", []), *node.get("aliases", [])])
             self.navigation_terms[rid] = {term for text in texts for term in lexical.text_tokens(text)}
-            self.key_phrases[rid] = (
-                lexical.normalize_text(meta["key"]),
-                lexical.normalize_text(re.sub(r"[._:/+\-]+", " ", meta["key"])),
-            )
 
     def verify(self):
         if clean_head(self.store) != self.index["memory_graph_head"]:
             raise ValueError("INDEX_STALE")
         for rel, expected in self.index["bound_files"].items():
-            if hashlib.sha256(local_bytes(self.store, rel)).hexdigest() != expected:
+            if hashlib.sha256(_bound_bytes(self.store, rel)).hexdigest() != expected:
                 raise ValueError("ACTIVE_INDEX_CHANGED")
 
     def project(self, cwd: Path) -> str | None:
@@ -383,13 +485,22 @@ class Retriever:
                 allowed.add(rec.get("project_id"))
         return allowed
 
-    def read(self, rid: str, freshness_cache=None) -> dict:
+    def read(self, rid: str, freshness_cache=None, *, _memberships=None) -> dict:
         meta = self.records[rid]
         raw = local_bytes(self.store, meta["record_path"])
         if hashlib.sha256(raw).hexdigest() != meta["record_sha256"]:
             raise ValueError("RECORD_CHANGED")
         r = json.loads(raw)
-        active = json.loads(local_bytes(self.store, meta["active_index_path"]))["entries"]
+        # Membership is shared only inside this pre/post-verified recall.
+        # Direct read() calls always open the file; never memoize across queries.
+        rel = meta["active_index_path"]
+        memberships = {} if _memberships is None else _memberships
+        if rel not in memberships:
+            data = local_bytes(self.store, rel)
+            if hashlib.sha256(data).hexdigest() != self.index["bound_files"].get(rel):
+                raise ValueError("ACTIVE_INDEX_CHANGED")
+            memberships[rel] = json.loads(data)["entries"]
+        active = memberships[rel]
         if active.get(f"{r['class']}:{r['key']}") != rid:
             raise ValueError("RECORD_NOT_ACTIVE")
         if any(r.get(k) != meta.get(k) for k in ("id", "key", "class", "scope", "project_id")):
@@ -438,7 +549,14 @@ class Retriever:
         # unknown-context lexical fallback or introduce a foreign project.
         allowed = self.allowed(query, self.project(cwd))
         facets = [{"id": "original", "query": query}, *plan["facets"]]
-        ranked = [self._rank_pointers(f["query"], cwd, allowed_projects=allowed) for f in facets]
+        # A facet may repeat the original. Retain both provenance IDs but
+        # never store queries, embeddings or returned records across requests.
+        unique = {}
+        for facet in facets:
+            text = facet["query"]
+            if text not in unique:
+                unique[text] = self._rank_pointers(text, cwd, allowed_projects=allowed)
+        ranked = [unique[facet["query"]] for facet in facets]
         maximum = min(100, max(20, limit * 5))
         order, seen = [], set()
         for position in range(maximum):
@@ -473,12 +591,63 @@ class Retriever:
         result["retrieval"]["score_meaning"] = "maximum per-query score; not answer confidence"
         return result
 
+    def _dense_scores(self, query: str, eligible: set) -> tuple[dict, bool]:
+        scores = dict.fromkeys(eligible, 0.0)
+        if self.encoder is None or not query.strip():
+            return scores, False
+        # Never score a truncated prefix that omits late constraints.
+        tokenizer = getattr(self.encoder, "tokenizer", None)
+        if tokenizer is not None and tokenizer.encode(query).overflowing:
+            return scores, True
+        if not eligible or not self._chunk_groups:
+            return scores, False
+        vec = self.encoder.np.asarray(self.encoder.encode([query])[0])
+        projects = {self.records[rid].get("project_id") for rid in eligible}
+        for pid in projects:
+            chunks = self._chunk_groups.get(pid)
+            if not chunks:
+                continue
+            # An implicit lexical reference may authorize
+            # only part of one project. Never cache that subset as the whole.
+            if all(c["record_id"] in eligible for c in chunks):
+                if pid not in self._matrices:
+                    self._matrices[pid] = self.encoder.np.asarray([c["vector"] for c in chunks])
+                matrix = self._matrices[pid]
+            else:
+                chunks = [c for c in chunks if c["record_id"] in eligible]
+                if not chunks:
+                    continue
+                matrix = self.encoder.np.asarray([c["vector"] for c in chunks])
+            for chunk, value in zip(chunks, matrix @ vec, strict=True):
+                rid = chunk["record_id"]
+                scores[rid] = max(scores[rid], float(value))
+        return scores, False
+
+    def _literal_evidence(self, normalized, eligible):
+        if self.fusion not in ("routed", "cascade"):
+            return set()
+        matches = {rid for rid in eligible if any(
+            len(h) >= 4 and h in normalized for h in self._prepared.hints[rid]
+        )}
+        if self.fusion == "cascade":
+            matches.update(rid for rid in eligible if any(
+                len(p) >= 2 and p in normalized
+                for uid in self.records[rid]["node_uids"] for p in self._prepared.phrases[uid]
+            ))
+        return matches
+
     def _rank_pointers(self, query: str, cwd: Path, *, allowed_projects=None) -> dict:
         current = self.project(cwd)
         allowed = self.allowed(query, current) if allowed_projects is None else allowed_projects
         # Score pointers first. Only bounded, scoped candidates below may open bodies.
-        old = lexical.score_pointers(self.lexical, query, len(self.records) or 1, cwd)
         q = words(query)
+        eligible = {rid for rid, m in self.records.items() if m.get("project_id") in allowed}
+        fallback_scope = (self.fusion == "baseline" and allowed_projects is None
+                          and current is None and allowed == {None})
+        scores = lexical.score_pointers(
+            self.lexical, query, len(self.records) or 1, cwd, prepared=self._prepared,
+            candidate_ids=None if fallback_scope else eligible, compact=True,
+        )["scores"]
         query_terms = set(lexical.text_tokens(query))
         query_text = lexical.normalize_text(query)
         evidence = {
@@ -501,95 +670,67 @@ class Retriever:
                            or term in self.navigation_terms[rid]
                            for term, hashed in content_words.items()) * 2 >= len(content)
                 }
-        eligible = {rid for rid, m in self.records.items() if m.get("project_id") in allowed}
-        # Resolve scope before comparing scores from differently scoped records.
-        # An unrequested project's short text must not displace a global match.
-        scoped_match = any(
-            e["id"] in eligible and e["id"] in evidence and e["vector_pointer"]["score"] >= 0.17
-            for e in old["entries"]
-        )
-        if allowed_projects is None and current is None and allowed == {None} and not scoped_match:
-            best = max((e["vector_pointer"]["score"] for e in old["entries"]
-                        if e["id"] in evidence), default=0)
-            eligible.update(
-                e["id"]
-                for e in old["entries"]
-                if e["id"] in evidence and e["vector_pointer"]["score"] >= max(0.17, best * 0.5)
-            )
-        sparse = {
-            e["id"]: e["vector_pointer"]["score"] for e in old["entries"] if e["id"] in eligible
-        }
-        count = len(self.records)
-        avg = sum(m["lexical_length"] for m in self.records.values()) / max(count, 1)
-        bm = {}
-        for rid in eligible:
-            m = self.records[rid]
-            score = 0
-            for token in q:
-                tf = m["lexical_counts"].get(token, 0)
-                df = self.index["hybrid"]["document_frequency"].get(token, 0)
-                if tf:
-                    idf = math.log(1 + (count - df + 0.5) / (df + 0.5))
-                    score += (
-                        idf
-                        * tf
-                        * 2.2
-                        / (tf + 1.2 * (0.25 + 0.75 * m["lexical_length"] / max(avg, 1)))
-                    )
-            bm[rid] = score
-        dense = {rid: 0.0 for rid in eligible}
-        # Planned queries must not silently lose late conditions to the encoder's
-        # token window. Keep full lexical search, report skipped dense scoring.
-        window_exceeded = bool(allowed_projects is not None and self.encoder
-                               and self.encoder.tokenizer.encode(query).overflowing)
-        if self.encoder and query.strip() and not window_exceeded:
-            vec = self.encoder.np.asarray(self.encoder.encode([query])[0])
-            chunks = self.index["hybrid"]["chunks"]
-            if chunks and self._dense_matrix is None:
-                self._dense_matrix = self.encoder.np.asarray([c["vector"] for c in chunks])
-            sims = self._dense_matrix @ vec if chunks else []
-            for chunk, score in zip(chunks, sims):
-                if chunk["record_id"] in eligible:
-                    rid = chunk["record_id"]
-                    dense[rid] = max(dense[rid], float(score))
+        if fallback_scope and not any(
+            scores.get(rid, 0) >= 0.17 for rid in eligible if rid in evidence
+        ):
+            best = max((score for rid, score in scores.items() if rid in evidence), default=0)
+            eligible.update(rid for rid, score in scores.items()
+                            if rid in evidence and score >= max(0.17, best * 0.5))
+        sparse = {rid: score for rid, score in scores.items() if rid in eligible}
+        bm = dict.fromkeys(eligible, 0)
+        for token in q:
+            for rid, contribution in self._bm25.get(token, ()):
+                if rid in eligible:
+                    bm[rid] += contribution
+        dense, window_exceeded = self._dense_scores(query, eligible)
 
-        def ordered(scores):
-            return sorted(scores, key=lambda rid: (-scores[rid], self.records[rid]["key"]))
-
-        ranks = [
-            {rid: n + 1 for n, rid in enumerate(ordered(scores))}
-            for scores in (sparse, bm, dense)
-            if any(scores.values())
-        ]
-        fused = {rid: sum(1 / (60 + r[rid]) for r in ranks if rid in r) for rid in eligible}
-        best_sparse = max((score for rid, score in sparse.items() if rid in evidence), default=0)
-        best_dense = max(dense.values(), default=0)
         exact = {
-            rid for rid in eligible if self.records[rid]["key"] in lexical.normalize_text(query)
+            rid for rid in eligible if self.records[rid]["key"] in query_text
         }
-        trusted = {
-            rid
-            for rid in eligible
-            if rid in exact or (rid in evidence and sparse.get(rid, 0) >= max(0.17, best_sparse * 0.5))
-        }
-        semantic = {
-            rid
-            for rid in eligible
-            if dense.get(rid, 0)
-            >= max(
-                self.index["hybrid"]["dense_minimum"],
-                best_dense - self.index["hybrid"]["dense_window"],
+        if self.fusion != "baseline":
+            hybrid = self.index["hybrid"]
+            order, fused = hybrid_fusion.combine(
+                self.fusion, eligible=eligible, exact=exact,
+                sparse={k: v for k, v in sparse.items() if k in evidence}, bm=bm, dense=dense,
+                hints=self._literal_evidence(query_text, eligible),
+                keys={rid: self.records[rid]["key"] for rid in eligible},
+                minimum=hybrid["dense_minimum"], window=hybrid["dense_window"],
             )
-        }
-        # Preserve the precise lexical channel. RRF resolves candidates when the
-        # lexical channel abstains; semantic extras never displace a strong hit.
-        if trusted:
-            order = sorted(trusted, key=lambda rid: (rid not in exact, -sparse.get(rid, 0), rid))
         else:
-            order = sorted(
-                semantic,
-                key=lambda rid: (-fused[rid], -dense.get(rid, 0), self.records[rid]["key"]),
-            )
+            def ordered(scores):
+                return sorted(scores, key=lambda rid: (-scores[rid], self.records[rid]["key"]))
+
+            ranks = [
+                {rid: n + 1 for n, rid in enumerate(ordered(scores))}
+                for scores in (sparse, bm, dense)
+                if any(scores.values())
+            ]
+            fused = {rid: sum(1 / (60 + r[rid]) for r in ranks if rid in r) for rid in eligible}
+            best_sparse = max((score for rid, score in sparse.items() if rid in evidence), default=0)
+            best_dense = max(dense.values(), default=0)
+            trusted = {
+                rid
+                for rid in eligible
+                if rid in exact or (rid in evidence and sparse.get(rid, 0) >= max(0.17, best_sparse * 0.5))
+            }
+            semantic = {
+                rid
+                for rid in eligible
+                if dense.get(rid, 0)
+                >= max(
+                    self.index["hybrid"]["dense_minimum"],
+                    best_dense - self.index["hybrid"]["dense_window"],
+                )
+            }
+            # Preserve the precise lexical channel. RRF resolves candidates when the
+            # lexical channel abstains; semantic extras never displace a strong hit.
+            if trusted:
+                order = sorted(trusted, key=lambda rid: (rid not in exact, -sparse.get(rid, 0), rid))
+            else:
+                order = sorted(
+                    semantic,
+                    key=lambda rid: (-fused[rid], -dense.get(rid, 0), self.records[rid]["key"]),
+                )
         return {"order": order, "eligible": eligible, "sparse": sparse, "bm": bm,
                 "dense": dense, "fused": fused, "current": current,
                 "dense_window_exceeded": window_exceeded}
@@ -603,8 +744,10 @@ class Retriever:
         needs_review = []
         stale_ids = set()
         freshness_cache = {}
+        memberships = {}
         scan_limit = min(100, max(20, limit * 5))
         scanned = 0
+        leading = "none"
 
         def usable(record):
             return (
@@ -616,7 +759,7 @@ class Retriever:
         for rid in order[:scan_limit]:
             if len(chosen) >= limit:
                 break
-            r = self.read(rid, freshness_cache)
+            r = self.read(rid, freshness_cache, _memberships=memberships)
             scanned += 1
             r["vector_pointer"] = {
                 "recall_tier": "primary",
@@ -627,6 +770,13 @@ class Retriever:
                 "current_project_id": current,
                 "cross_project_reference": bool(r.get("project_id") and r["project_id"] != current),
             }
+            if scanned == 1:
+                if not self.source_checks:
+                    leading = "unchecked"
+                elif r["source_freshness"]["current_use_allowed"]:
+                    leading = "current"
+                else:
+                    leading = "history" if usable(r) else "needs_review"
             if usable(r):
                 entries.append(r)
                 chosen.append(rid)
@@ -635,8 +785,10 @@ class Retriever:
                 if len(needs_review) < 20:
                     r["vector_pointer"]["recall_tier"] = "needs_review"
                     needs_review.append(r)
+        primary_withheld = scanned - len(entries)
         related = {}
-        for position, rid in enumerate(chosen):
+        # No graph expansion when the caller only requests primary records.
+        for position, rid in enumerate(chosen if association_limit else ()):
             for uid in self.records[rid]["node_uids"]:
                 for other in {uid} | self.adj[uid]:
                     for target in self.nodes[other]["record_ids"]:
@@ -672,7 +824,7 @@ class Retriever:
         )[: min(100, max(20, association_limit * 5))]:
             if len(associated) >= association_limit:
                 break
-            r = self.read(rid, freshness_cache)
+            r = self.read(rid, freshness_cache, _memberships=memberships)
             r["vector_pointer"] = {
                 "recall_tier": "association",
                 "association_hops": min(x["hops"] for x in related[rid]["reasons"]),
@@ -700,15 +852,20 @@ class Retriever:
             "needs_review": needs_review,
             "source_checks": self.source_checks,
             "retrieval": {
-                "method": "RRF",
+                "method": "RRF" if self.fusion == "baseline" else self.fusion,
+                **({"fusion_policy": self.fusion} if self.fusion != "baseline" else {}),
                 "dense_enabled": bool(self.encoder),
+                "dense_window_exceeded": ranking["dense_window_exceeded"],
                 "candidate_scan_limit": scan_limit,
                 "candidates_checked": scanned,
+                "leading_match": leading,
+                "primary_withheld": primary_withheld,
+                "ranked_candidates": len(order),
                 "scan_budget_exhausted": scanned >= scan_limit
                 and len(chosen) < limit
                 and (len(order) > scanned or ranking.get("candidate_union_truncated", False)),
                 "scope_mode": "current-plus-explicit-reference"
-                if current
+                if current or self.fusion != "baseline"
                 else "unknown-context-with-labeled-lexical-references",
             },
         }
@@ -728,6 +885,8 @@ def main():
     r.add_argument("--index", required=True)
     r.add_argument("--query", required=True)
     r.add_argument("--cwd", default=str(Path.cwd()))
+    r.add_argument("--fusion", choices=("baseline", *hybrid_fusion.POLICIES), default="baseline",
+                   help="Offline retrieval experiment only. Does not change the server or index.")
     r.add_argument("--limit", type=int, default=5)
     r.add_argument("--query-plan", type=Path, help="Caller-understood plan JSON; no implicit literal fallback")
     args = p.parse_args()
@@ -760,7 +919,7 @@ def main():
                                        limit=args.limit)
             result = query_plan.decision_result(plan)
             if result is None:
-                result = Retriever(json.loads(Path(args.index).read_text(encoding="utf-8"))).recall(
+                result = Retriever(json.loads(Path(args.index).read_text(encoding="utf-8")), fusion=args.fusion).recall(
                     args.query, Path(args.cwd), args.limit, query_plan=plan
                 )
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -80,6 +80,8 @@ The standard Python MCP SDK is tested; that does not establish compatibility wit
 
 ## Daily use
 
+For questions about a specific fact, see [local claim checks and structured uploads](docs/claim-check.md). The optional Apple silicon worker runs on demand. The default retrieval path remains available.
+
 Optional Skill discovery is separate from memory recall: use
 `python -m chmemx.skill_retrieval --catalog CATALOG.json --intent INTENT.json`.
 The caller first resolves positive goals and forbidden actions; candidates are filtered

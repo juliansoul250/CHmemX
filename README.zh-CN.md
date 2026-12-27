@@ -66,6 +66,8 @@ Windows 用 `py -3 -m venv .venv` 创建环境，后续改用 `.venv\Scripts\pyt
 
 ## 日常使用
 
+查询具体事实时可选用[本地核验与结构化保存](docs/zh-CN/claim-check.md)。核验模型仅按需在 Apple 芯片设备上运行，普通检索继续可用。
+
 可选Skill检索与记忆召回分开：
 `python -m chmemx.skill_retrieval --catalog CATALOG.json --intent INTENT.json`。
 调用方先明确正向目标和禁止动作；模块在相似度排序前筛选候选，排序后复核约束，

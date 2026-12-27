@@ -484,7 +484,16 @@ def build_index(
         "unassigned_record_ids": unassigned,
         "candidate_entries_included": False,
     }
-    generated = evaluate_index(result, generated_evaluation_suite(result))
+    # This one build owns a fixed index. evaluate_index checks HEAD on entry,
+    # and we check again after the last query, before returning any metrics.
+    prepared = PreparedPointers(result)
+
+    def coverage_ranker(index, query, limit, cwd, *, association_limit=3):
+        pointers = score_pointers(index, query, limit, cwd, prepared=prepared)
+        return _load_selected(store, pointers)
+
+    generated = evaluate_index(result, generated_evaluation_suite(result), ranker=coverage_ranker)
+    ensure_fresh(result)
     result["quality"] = {
         "generated_coverage": evaluation_summary(generated),
         "generated_suite_digest": generated["suite_digest"],
@@ -520,12 +529,61 @@ def rank_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> d
     return score_pointers(index, query, limit, cwd)
 
 
-def score_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> dict[str, Any]:
-    """Pure snapshot scoring. Caller owns freshness and selected-record validation."""
+def _key_terms(record):
+    key = record["key"]
+    return normalize_text(key), normalize_text(re.sub(r"[._:/+\-]+", " ", str(key)))
+
+
+def _node_terms(node):
+    phrases = [node["title"], *(node.get("keywords") or []), *(node.get("aliases") or [])]
+    return tuple(term for phrase in phrases if len(term := normalize_text(phrase)) >= 2)
+
+
+class PreparedPointers:
+    """Compiled, query-independent features owned by one verified reader."""
+
+    def __init__(self, index):
+        self.index = index
+        self.weights = feature_weight_map(index)
+        self.keys = {r["id"]: _key_terms(r) for r in index["records"]}
+        self.hints = {r["id"]: tuple(map(normalize_text, r.get("hints") or ()))
+                      for r in index["records"]}
+        self.phrases = {n["uid"]: _node_terms(n) for n in index["nodes"]}
+        # Vectors produced by sparse_vector are sorted by bucket. Accumulate
+        # postings in that same order to preserve the original cosine rounding.
+        self.postings = {}
+        for group, key in (("cells", "id"), ("nodes", "uid"), ("records", "id")):
+            for row in index[group]:
+                for bucket, weight in row.get("vector") or ():
+                    self.postings.setdefault(int(bucket), []).append(
+                        (group, row[key], float(weight))
+                    )
+
+    def scores(self, query_vector, candidate_ids):
+        scores = {"cells": {}, "nodes": {}, "records": {}}
+        for bucket, value in query_vector:
+            for group, rid, weight in self.postings.get(int(bucket), ()):
+                if group == "records" and candidate_ids is not None and rid not in candidate_ids:
+                    continue
+                group_scores = scores[group]
+                group_scores[rid] = group_scores.get(rid, 0.0) + value * weight
+        return scores
+
+
+def score_pointers(
+    index: dict[str, Any], query: str, limit: int, cwd: Path, *,
+    candidate_ids: set | None = None, prepared: PreparedPointers | None = None,
+    compact: bool = False,
+) -> dict[str, Any]:
+    """Score one snapshot. The caller verifies currency and selected records."""
+    if prepared is not None and prepared.index is not index:
+        raise VectorError("PREPARED_INDEX_MISMATCH")
     dimensions = int(index["vectorizer"]["dimensions"])
-    weights = feature_weight_map(index)
+    weights = prepared.weights if prepared is not None else feature_weight_map(index)
     query_vector = sparse_vector([(query, 1.0)], dimensions, weights)
     if not query_vector:
+        if compact:
+            return {"scores": {}}
         return {
             "status": "OK",
             "query": query,
@@ -542,9 +600,15 @@ def score_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> 
         )
     )
 
+    precomputed = prepared.scores(query_vector, candidate_ids) if prepared else None
+
+    def dot(group, key, row):
+        if precomputed is not None:
+            return precomputed[group].get(key, 0.0)
+        return cosine(query_vector, row.get("vector") or [])
+
     cell_scores = {
-        str(cell["id"]): cosine(query_vector, cell["vector"])
-        for cell in index["cells"]
+        str(cell["id"]): dot("cells", cell["id"], cell) for cell in index["cells"]
     }
     top_cells = [
         cell_id
@@ -553,7 +617,7 @@ def score_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> 
     ]
     cell_by_id = {str(cell["id"]): cell for cell in index["cells"]}
     node_scores = {
-        str(node["uid"]): cosine(query_vector, node["vector"])
+        str(node["uid"]): dot("nodes", node["uid"], node)
         for node in index["nodes"]
     }
     for cell_id in top_cells:
@@ -575,12 +639,13 @@ def score_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> 
                     seed_score * float(profile["relation_decay"]),
                 )
 
-    record_meta = {str(record["id"]): record for record in index["records"]}
+    record_meta = {str(record["id"]): record for record in index["records"]
+                   if candidate_ids is None or record["id"] in candidate_ids}
     active_project = current_project(index, cwd)
     query_text = normalize_text(query)
     record_scores: dict[str, float] = {}
     score_parts: dict[str, dict[str, float]] = {}
-    record_matches: dict[str, dict[str, list[str]]] = {
+    record_matches: dict[str, dict[str, list[str]]] = {} if compact else {
         record_id: {"cells": [], "nodes": []} for record_id in record_meta
     }
     # Scatter each cell score once per membership, not once per record lookup.
@@ -589,50 +654,41 @@ def score_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> 
     for cell_id, cell in cell_by_id.items():
         score = cell_scores[cell_id]
         for record_id in cell["member_record_ids"]:
+            if record_id not in record_meta:
+                continue
             record_cell_scores[record_id] = max(record_cell_scores.get(record_id, score), score)
-            if cell_id in top_cells:
+            if not compact and cell_id in top_cells:
                 record_matches[record_id]["cells"].append(cell_id)
     for uid, score in node_scores.items():
-        if score <= 0:
+        if compact or score <= 0:
             continue
         for record_id in node_by_uid[uid]["record_ids"]:
-            record_matches[record_id]["nodes"].append(uid)
+            if record_id in record_meta:
+                record_matches[record_id]["nodes"].append(uid)
 
     for record_id, metadata in record_meta.items():
-        direct_score = cosine(query_vector, metadata.get("vector") or [])
+        direct_score = dot("records", record_id, metadata)
         node_score = max(
             (node_scores.get(uid, 0.0) for uid in metadata.get("node_uids") or []),
             default=0.0,
         )
         cell_score = record_cell_scores.get(record_id, 0.0)
-        key_text = normalize_text(metadata["key"])
-        key_words = normalize_text(re.sub(r"[._:/+\-]+", " ", str(metadata["key"])))
-        exact_key = bool(
-            query_text
-            and (
-                (key_text and key_text in query_text)
-                or (key_words and key_words in query_text)
-            )
-        )
+        keys = prepared.keys[record_id] if prepared else _key_terms(metadata)
+        exact_key = any(key and key in query_text for key in keys)
         phrase_hits = 0
         for uid in metadata.get("node_uids") or []:
             node = node_by_uid.get(uid)
-            if not node:
-                continue
-            phrases = [node["title"], *(node.get("keywords") or []), *(node.get("aliases") or [])]
-            phrase_hits += sum(
-                1
-                for phrase in phrases
-                if len(normalize_text(phrase)) >= 2 and normalize_text(phrase) in query_text
-            )
+            if node:
+                phrases = prepared.phrases[uid] if prepared else _node_terms(node)
+                phrase_hits += sum(phrase in query_text for phrase in phrases)
         exact_bonus = (
             float(profile["exact_key_boost"]) if exact_key else 0.0
         ) + min(
             float(profile["exact_phrase_cap"]),
             phrase_hits * float(profile["exact_phrase_boost"]),
         )
-        hint_hits = sum(1 for phrase in metadata.get("hints") or []
-                        if normalize_text(phrase) in query_text)
+        hints = prepared.hints[record_id] if prepared else map(normalize_text, metadata.get("hints") or ())
+        hint_hits = sum(phrase in query_text for phrase in hints)
         exact_bonus = min(float(profile["exact_phrase_cap"]),
                           exact_bonus + hint_hits * float(profile["exact_phrase_boost"])) if not exact_key else exact_bonus
         project_bonus = (
@@ -648,6 +704,8 @@ def score_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> 
             + project_bonus
         )
         record_scores[record_id] = final_score
+        if compact:
+            continue
         score_parts[record_id] = {
             "direct": direct_score,
             "node": node_score,
@@ -655,6 +713,10 @@ def score_pointers(index: dict[str, Any], query: str, limit: int, cwd: Path) -> 
             "exact": exact_bonus,
             "project": project_bonus,
         }
+
+    if compact:
+        # RRF needs every rounded score, not copies of every record and explanation.
+        return {"scores": {rid: round(v, 8) for rid, v in record_scores.items()}}
 
     ordered_records = sorted(record_scores.items(), key=lambda item: (-item[1], item[0]))
     best_record_score = ordered_records[0][1] if ordered_records else 0.0
@@ -706,6 +768,11 @@ def ranked(index: dict[str, Any], query: str, limit: int, cwd: Path,
     """Legacy full-record API; preserve its response and accepted-record checks."""
     result = rank_pointers(index, query, limit, cwd)
     store = Path(str(index["memory_graph_store"])).expanduser().resolve()
+    return _load_selected(store, result)
+
+
+def _load_selected(store: Path, result: dict) -> dict:
+    """Verify each selected identity, including during build-time coverage checks."""
     entries = []
     for pointer in result["entries"]:
         record = load_json(store / pointer["record_path"])
@@ -1157,7 +1224,22 @@ def optimize_scoring(
 
 
 def route_upload(index: dict[str, Any], export_path: Path) -> dict[str, Any]:
+    """Route an export without modifying the source index or the store."""
+    if index.get("type") == "memorygraph-hybrid-pointer-v3":
+        if __package__:
+            from .retrieval_v3 import Retriever
+        else:
+            from retrieval_v3 import Retriever
+        reader = Retriever(index)
+        reader.verify()
+        result = _route_verified(reader.lexical, export_path)
+        reader.verify()
+        return result
     ensure_fresh(index)
+    return _route_verified(index, export_path)
+
+
+def _route_verified(index: dict[str, Any], export_path: Path) -> dict[str, Any]:
     payload = load_export(export_path)
     inventory, source_report = assemble(payload)
     if inventory is None:
@@ -1182,6 +1264,8 @@ def route_upload(index: dict[str, Any], export_path: Path) -> dict[str, Any]:
         project_id = None
         if candidate["scope"] == "project":
             project_id = roots.get(str(Path(str(source["project_root"])).expanduser().resolve()))
+            if project_id is None:
+                raise VectorError("PROJECT_UNREGISTERED: cannot route a project export globally")
         vector = sparse_vector(
             [
                 (candidate["key"], 4.0),
@@ -1194,11 +1278,13 @@ def route_upload(index: dict[str, Any], export_path: Path) -> dict[str, Any]:
             weights,
         )
         cell_scores = sorted(
-            ((str(cell["id"]), cosine(vector, cell["vector"])) for cell in index["cells"]),
+            ((str(cell["id"]), cosine(vector, cell["vector"])) for cell in index["cells"]
+             if cell.get("project_id") == project_id),
             key=lambda item: (-item[1], item[0]),
         )
         node_scores = sorted(
-            ((str(node["uid"]), cosine(vector, node["vector"])) for node in index["nodes"]),
+            ((str(node["uid"]), cosine(vector, node["vector"])) for node in index["nodes"]
+             if node.get("project_id") == project_id),
             key=lambda item: (-item[1], item[0]),
         )
         active = record_identities.get(

@@ -18,12 +18,15 @@ signatures = ["cryptography>=41,<50"]
 test = ["mcp>=1.28,<2", "cryptography>=41,<50"]
 
 [tool.setuptools]
-packages = ["chmemx", "chmemx.runtime", "chmemx.scripts"]
+packages = ["chmemx", "chmemx.claim", "chmemx.runtime", "chmemx.scripts"]
 
 [tool.setuptools.package-dir]
 "chmemx" = "src/chmemx"
 "chmemx.runtime" = "runtime"
 "chmemx.scripts" = "scripts"
+
+[tool.setuptools.package-data]
+"chmemx.claim" = ["weights.json"]
 
 [tool.ruff]
 line-length = 100

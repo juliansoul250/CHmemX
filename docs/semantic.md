@@ -187,3 +187,75 @@ does not silently replace them or fetch a new model. Keep the previous working r
 the candidate passes your gates. A source commit makes an old index stale; rebuild before use.
 Rolling back the tool/index does not revert memory facts. Memory corrections use the Owner-confirmed
 workflow; no filesystem cleanup or automatic Git history rewrite is part of retrieval optimization.
+
+## Retrieval cost and integrity
+
+The v3 reader compiles sparse bucket postings, normalized phrases and BM25 contributions
+once per verified index. Lexical scoring still uses query-time project resolution. Dense
+matrices are partitioned by project and created only when selected. Partial selections
+use temporary rows. Neither queries, results nor freshness decisions are cached between
+requests. An identical facet reuses the original ranking only within its request.
+
+For an overlong literal query, the reader uses the entire lexical query and reports
+`retrieval.dense_window_exceeded=true`. It does not silently embed only the prefix.
+In a plan this field describes the original question. Inspect the flag for each facet in
+`understanding.facets` separately. `dense_enabled` indicates model availability, not
+whether a specific query fit the model window.
+
+The builder reads committed blobs in bounded groups of 32, checks the bytes of each
+record and verifies the store on both sides of the build. Incremental reuse groups old
+chunks in their original order. The model, embedding recipe and index format are unchanged.
+A missing or nonregular project source remains ineligible as a current fact. Sources
+are checked again on the next request. Passing retrieval tests never authorizes a write.
+
+## Offline ranking experiments
+
+The serving default remains `baseline`. Use `python -m chmemx.scripts.retrieval_v3 recall
+--index INDEX --query TEXT --cwd PROJECT --query-plan PLAN.json --fusion selective` in an isolated local
+evaluation. An omitted plan yields `NEEDS_UNDERSTANDING` without searching. The
+reader API also permits literal compatibility tests via
+`Retriever(index, fusion="selective")`. The switch is
+request-local to the CLI process or the reader instance. It cannot change MCP settings,
+publish an index or approve a record. All experimental modes require the scope of the
+original request, with no implicit lexical fallback to unnamed projects.
+
+`rrf` compares positive channel ranks. `relative` uses channel min-max scores.
+`balanced` weights cosine evidence more heavily. `guarded` tests an absolute and
+margin filter, `routed` also considers matching curated hints, and `cascade`
+tests a phrase-triggered lexical stage. `fill` gives trusted lexical results priority
+and fills remaining slots from the fused list. `selective` keeps exact keys and strong
+lexical matches first, then limits additional results to close semantic neighbors.
+Thresholds were explored on small synthetic multilingual fixtures with the pinned
+encoder. They are not calibrated for other models. Scores are not probabilities.
+The order may use lexical precedence, so sorting results by score again is incorrect.
+
+`retrieval.leading_match` describes the first checked candidate, even when it is
+withheld. Values are `none`, `current`, `history`, `needs_review`, or `unchecked`
+(the last is reserved for explicit snapshot tests). `primary_withheld` counts
+unavailable primary candidates actually scanned, excluding associations.
+`ranked_candidates` is the size of the primary list before source checks, after any
+plan union bound. Neither metric measures factual correctness. The POSIX reader
+opens each bound path from its root one component at a time without following
+symlinks. It rechecks bytes before and after every recall. Platforms without
+directory-relative no-follow opens use the established checked path reader.
+
+## Optional passage checks
+
+For local questions requiring evidence, use
+`chmemx.scripts.evidence_reader.EvidenceReader(index, model_dir)` with the normal recall
+arguments. The ordinary reader is unchanged. Supply the public ONNX Community BGE reranker
+v2 m3 quantized weights and tokenizer locally. Name the files model.onnx and tokenizer.json.
+The reader verifies the published digests in scripts/evidence.py before loading them.
+The tool does not download weights. No prompts or records go to a provider.
+
+Evidence mode keeps the original project ceiling. Within an existing project it abstains
+on requests naming another registered project. It excludes historical-only lessons and
+checks current candidate bodies against the question and requested measurement types.
+A supported candidate can still be wrong. Inspect the cited condition and date, and check
+each part of a compound question. Associations are only for navigation. An exact key
+lookup does not prove the record answers a different question. A model-window error
+suppresses the comparison instead of using a truncated query or an incomplete passage.
+
+Use fact_fields.render to produce a reviewed body for a single claim. It preserves the
+subject, attribute, value with units and optional conditions. The body remains ordinary
+text in the same index format and follows existing source and review rules.

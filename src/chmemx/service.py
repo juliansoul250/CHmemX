@@ -34,6 +34,7 @@ class Service:
         self.index_path = self.state / "index.json"
         self.reader = None
         self.reader_hash = None
+        self._claim_reader = None
 
     def initialize(self, project_id: str, mode="team"):
         if mode not in ("team", "personal"):
@@ -109,22 +110,54 @@ class Service:
         self.reader = None
         return {"status": "INDEX_READY", "head": index["memory_graph_head"]}
 
+    def _index_bytes(self):
+        path = self.index_path
+        if path.is_symlink() or not path.is_file():
+            raise core.MemoryError("STATE_UNAVAILABLE", "A regular local index is required.")
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            raise core.MemoryError("STATE_INVALID", "Cannot read the local index.") from exc
+
+    def _parse_index(self, raw):
+        try:
+            index = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise core.MemoryError("STATE_INVALID", "Invalid index JSON.") from exc
+        if not isinstance(index, dict):
+            raise core.MemoryError("STATE_INVALID", "The index must be a JSON object.")
+        if Path(index["memory_graph_store"]).resolve() != self.store:
+            raise ValueError("INDEX_STORE_MISMATCH")
+        return index
+
     def _reader(self):
         head = search.clean_head(self.store)
-        if not self.index_path.exists():
+        if not self.index_path.exists() and not self.index_path.is_symlink():
             self.rebuild()
-        index = core.load_json(self.index_path)
+        raw = self._index_bytes()
+        current = hashlib.sha256(raw).digest()
         requested_model = str(self.model_dir.resolve()) if self.model_dir else None
+        if (
+            self.reader is not None
+            and self.reader_hash == current
+            and self.reader.index["memory_graph_head"] == head
+            and self.reader.index["hybrid"].get("model_directory") == requested_model
+        ):
+            return self.reader
+        index = self._parse_index(raw)
         if (
             index["memory_graph_head"] != head
             or index["hybrid"].get("model_directory") != requested_model
         ):
             self.rebuild()
-            index = core.load_json(self.index_path)
-        current = index["index_digest"]
-        if self.reader is None or self.reader_hash != current:
-            self.reader = search.Retriever(index)
-            self.reader_hash = current
+            raw = self._index_bytes()
+            current = hashlib.sha256(raw).digest()
+            index = self._parse_index(raw)
+        if self._claim_reader is not None:
+            self._claim_reader.verifier.close()
+            self._claim_reader = None
+        self.reader = search.Retriever(index)
+        self.reader_hash = current
         return self.reader
 
     def start(self, query: str = "", upload_id: str | None = None, key_query: str | None = None):
@@ -166,24 +199,42 @@ class Service:
         return result
 
     def recall_understood(self, query: str, limit: int = 5, *, query_plan: dict | None = None,
-                          body_limit: int | None = None, association_limit: int = 3):
+                          body_limit: int | None = None, association_limit: int = 3,
+                          verify_claim: bool = False):
         from . import query_plan as plans
+        if type(verify_claim) is not bool:
+            raise ValueError("CLAIM_BOOLEAN_REQUIRED")
         plan = plans.validate(query, query_plan, limit=limit,
                               association_limit=association_limit, body_limit=body_limit)
         stopped = plans.decision_result(plan)
         if stopped:
             return stopped
         return self.recall(query, limit, query_plan=plan, body_limit=body_limit,
-                           association_limit=association_limit)
+                           association_limit=association_limit, verify_claim=verify_claim)
 
     def recall(self, query: str, limit: int = 5, *, body_limit: int | None = None,
-               association_limit: int = 3, query_plan: dict | None = None):
-        if body_limit is not None and (type(body_limit) != int or not 256 <= body_limit <= 16384):
-            raise ValueError("BODY_LIMIT_INVALID")
+               association_limit: int = 3, query_plan: dict | None = None,
+               verify_claim: bool = False):
+        from . import query_plan as plans
+        if type(verify_claim) is not bool:
+            raise ValueError("CLAIM_BOOLEAN_REQUIRED")
+        plan = plans.validate(query, query_plan, limit=limit, association_limit=association_limit,
+                              body_limit=body_limit)
+        if (verify_claim or plan is not None) and (plan is None or plan["decision"] != "search"):
+            return plans.decision_result(plan)
         reader = self._reader()
-        result = (reader.recall(query, self.cwd, limit, association_limit) if query_plan is None
-                  else reader.recall(query, self.cwd, limit, association_limit, query_plan=query_plan))
-        for record in result["entries"] + result["associations"] + result.get("needs_review", []):
+        if verify_claim:
+            if self._claim_reader is None or self._claim_reader.index is not reader.index:
+                from .claim.reader import ClaimReader
+                self._claim_reader = ClaimReader(reader.index)
+            reader = self._claim_reader
+        result = (reader.recall(query, self.cwd, limit, association_limit) if plan is None
+                  else reader.recall(query, self.cwd, limit, association_limit, query_plan=plan))
+        # Verification withholds the body and source of every review-only record.
+        display = result["entries"] + result["associations"]
+        if not verify_claim:
+            display += result.get("needs_review", [])
+        for record in display:
             receipt = core.load_json(
                 self.store
                 / "approvals"
