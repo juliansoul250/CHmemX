@@ -339,7 +339,6 @@ def build(
     reused = 0
     computed = 0
     if encoder:
-        make_chunks = encoder.record_chunks if chunking_recipe == CLAIM_RECIPE else encoder.chunks
         chunk_texts = []
         owners = []
         for meta in base["records"]:
@@ -352,6 +351,7 @@ def build(
                 dense.extend({"record_id": meta["id"], "vector": v} for v in cache[key])
                 reused += len(cache[key])
                 continue
+            make_chunks = encoder.record_chunks if chunking_recipe == CLAIM_RECIPE else encoder.chunks
             for chunk in make_chunks(raw_bodies[meta["id"]]):
                 owners.append(meta["id"])
                 chunk_texts.append(chunk)

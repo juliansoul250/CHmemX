@@ -106,7 +106,7 @@ class Service:
                     "related_cell_ids": [],
                 }
             ]
-        taxonomy = self.state / "taxonomy.json"
+        taxonomy = self.state / ("taxonomy-claim-r4.json" if claim else "taxonomy.json")
         core.atomic_json(taxonomy, {"cells": cells}, 0o600)
         path = self._index_path_for(claim)
         previous = core.load_json(path) if path.exists() else None
