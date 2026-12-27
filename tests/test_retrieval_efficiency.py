@@ -222,7 +222,9 @@ class RetrievalEfficiencyTests(unittest.TestCase):
 
     def test_legacy_full_reader_keeps_home_relative_store_paths(self):
         index = {**self.index, "type": v3.lexical.INDEX_TYPE, "memory_graph_store": "~/memory"}
-        with patch.dict(os.environ, {"HOME": str(self.service.store.parent)}):
+        # Windows resolves "~" via USERPROFILE. Keep both paths inside the fixture.
+        home = str(self.service.store.parent)
+        with patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
             result = v3.lexical.ranked(index, "preference.topic000.colour", 1, self.service.cwd)
         self.assertEqual("preference.topic000.colour", result["entries"][0]["key"])
 
